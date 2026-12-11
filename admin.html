@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Attendance organizer</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wide">
+<p class="error" id="err" hidden></p>
+<div class="card info" id="loginView" style="max-width:420px;margin:auto"><h1>Organizer sign-in</h1>
+<form id="login"><label for="pw">Password</label><input type="password" id="pw" required><button class="wide">Sign in</button></form></div>
+
+<div id="homeView" hidden>
+<div class="card"><h1>New meeting</h1><form id="create">
+<label>Title</label><input name="title" required maxlength="100">
+<label>Meeting location</label><div class="row"><button type="button" class="alt" id="loc">Use my current location</button><span class="muted" id="st">or type coordinates from a map</span></div>
+<div class="row"><div><label>Latitude</label><input name="lat" id="lat"></div><div><label>Longitude</label><input name="lon" id="lon"></div>
+<div><label>Radius (metres)</label><input type="number" name="radius" value="150" min="20" max="5000"></div></div>
+<p><label><input type="checkbox" name="noLocation" value="1"> No location check (less secure)</label></p>
+<button id="startBtn">Start meeting</button></form></div>
+<div class="card"><div class="row" style="justify-content:space-between"><h2>Meetings</h2><button id="exportAll">Excel: all meetings</button></div>
+<div class="scroll"><table><thead><tr><th>Title</th><th>Date</th><th></th></tr></thead><tbody id="meetings"></tbody></table></div></div>
+</div>
+
+<div id="meetingView" hidden>
+<p><button class="alt small" id="back">← All meetings</button></p>
+<div class="cols">
+<div class="card"><h1 id="mtitle"></h1><div id="qr"></div><p class="muted" id="qrnote"></p><button id="toggle"></button></div>
+<div>
+<div class="card"><h2><span id="count">0</span> present · <span id="rev">0</span> to review</h2>
+<div class="row"><button id="exportOne">Download Excel</button><button class="alt" id="spot">Spot-check 5 names</button></div><p id="picked"></p>
+<div class="scroll"><table><thead><tr><th>Number</th><th>Name</th><th>Time</th><th>Note</th><th></th></tr></thead><tbody id="list"></tbody></table></div></div>
+<div class="card"><h2>Add a student by hand</h2><form id="add" class="row">
+<input name="number" placeholder="6-digit number" pattern="[0-9]{6}" required><input name="name" placeholder="Name" required><input name="surname" placeholder="Surname" required>
+<button>Add</button></form></div>
+</div></div></div>
+</main>
+<script src="config.js"></script><script src="api.js"></script><script src="qr.js"></script><script src="xlsx.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let password = '', current = null, tokens = [], offset = 0, rotate = 15, rows = [], isOpen = false, timers = [];
+const call = data => api({password, ...data});
+function fail(e) { $('err').textContent = e.message; $('err').hidden = false; setTimeout(() => $('err').hidden = true, 6000); }
+const guard = fn => async e => { if (e && e.preventDefault) e.preventDefault(); try { await fn(e); } catch (x) { fail(x); } };
+function view(name) { for (const v of ['loginView', 'homeView', 'meetingView']) $(v).hidden = v !== name; }
+function el(tag, text, onclick, cls) { const e = document.createElement(tag); e.textContent = text; if (onclick) e.onclick = onclick; if (cls) e.className = cls; return e; }
+
+async function home() {
+  timers.forEach(clearInterval); timers = []; current = null;
+  const {meetings} = await call({action: 'meetings'});
+  view('homeView'); $('meetings').replaceChildren();
+  for (const m of meetings.reverse()) {
+    const tr = $('meetings').insertRow();
+    tr.insertCell().textContent = m.title; tr.insertCell().textContent = m.created;
+    tr.insertCell().append(el('button', 'Open', guard(() => openMeeting(m)), 'small'));
+  }
+}
+async function openMeeting(m) {
+  current = m; rows = []; tokens = []; isOpen = false;
+  view('meetingView'); $('mtitle').textContent = m.title; $('list').replaceChildren(); $('qr').replaceChildren(); $('picked').textContent = '';
+  await loadTokens(); await refresh(); draw();
+  timers = [setInterval(draw, 500), setInterval(guard(refresh), 8000), setInterval(guard(loadTokens), 240000)];
+}
+async function loadTokens() {
+  const id = current.id, sent = Date.now();
+  const t = await call({action: 'tokens', m: id});
+  if (!current || current.id !== id) return;
+  offset = t.now - (sent + Date.now()) / 2; rotate = t.rotate; tokens = t.tokens;
+}
+let shown = '';
+function draw() {
+  if (!current) return;
+  const slot = Math.floor((Date.now() + offset) / 1000 / rotate);
+  const t = isOpen && tokens.find(x => x.slot === slot);
+  $('qrnote').textContent = !isOpen ? 'Check-in is closed.' : 'Scan with your phone camera. The code changes every ' + rotate + ' seconds. Click it for full screen.';
+  const key = t ? current.id + ':' + slot : '';
+  if (key === shown && !!$('qr').firstChild === !!t) return;
+  shown = key;
+  if (!t) return $('qr').replaceChildren();
+  const url = new URL('index.html', location.href);
+  url.hash = new URLSearchParams({m: current.id, slot: t.slot, sig: t.sig});
+  const q = new QRLib.QRCode(-1, QRLib.Level.M);
+  // smallest QR version that fits the address
+  for (let v = 1; v <= 40; v++) { try { q.typeNumber = v; q.dataList = []; q.dataCache = null; q.addData(url.href); q.make(); break; } catch (e) { if (v === 40) throw e; } }
+  const n = q.getModuleCount(); let path = '';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) path += `M${c + 4} ${r + 4}h1v1h-1z`;
+  $('qr').innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n + 8} ${n + 8}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path d="${path}"/></svg>`;
+}
+async function refresh() {
+  const id = current.id;
+  const d = await call({action: 'live', m: id});
+  if (!current || current.id !== id) return;
+  rows = d.rows; isOpen = d.open;
+  $('toggle').textContent = isOpen ? 'Close check-in' : 'Reopen check-in';
+  $('count').textContent = rows.filter(x => x.status === 'present').length;
+  $('rev').textContent = rows.filter(x => x.status === 'review').length;
+  $('list').replaceChildren();
+  const order = {review: 0, present: 1, rejected: 2};
+  for (const x of [...rows].sort((a, b) => order[a.status] - order[b.status])) {
+    const tr = $('list').insertRow(); tr.className = x.status;
+    for (const text of [x.number, x.name + ' ' + x.surname, x.time.slice(11), x.note]) tr.insertCell().textContent = text;
+    const td = tr.insertCell();
+    const act = (label, action) => td.append(el('button', label, guard(async () => { await call({action, m: id, number: x.number}); await refresh(); }), 'small alt'), ' ');
+    if (x.status !== 'present') act('Approve', 'present');
+    if (x.status !== 'rejected') act('Reject', 'rejected');
+    act('Reset phone', 'reset');
+  }
+}
+function download(blob, name) { const a = el('a', ''); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove(); }
+const HEAD = ['Student Number', 'Name', 'Surname'];
+$('exportOne').onclick = guard(async () => {
+  await refresh();
+  const pick = s => rows.filter(r => r.status === s).sort((a, b) => a.number.localeCompare(b.number));
+  const sheet = (name, status) => ({name, rows: [[...HEAD, 'Check-in Time', 'Note'], ...pick(status).map(r => [r.number, r.name, r.surname, r.time, r.note])]});
+  download(makeXlsx([sheet('Attendance', 'present'), sheet('Needs review', 'review'), sheet('Rejected', 'rejected')]), `attendance_${current.id}_${current.created.slice(0, 10)}.xlsx`);
+});
+$('exportAll').onclick = guard(async () => {
+  const d = await call({action: 'export'});
+  const present = new Set(d.attendance.filter(a => a.status === 'present').map(a => a.meeting + '|' + a.number));
+  const body = d.students.sort((a, b) => a.number.localeCompare(b.number)).map(s => {
+    const marks = d.meetings.map(m => present.has(m.id + '|' + s.number) ? 1 : 0);
+    return [s.number, s.name, s.surname, ...marks, marks.reduce((a, b) => a + b, 0)];
+  });
+  download(makeXlsx([{name: 'All meetings', rows: [[...HEAD, ...d.meetings.map(m => `${m.title} (${m.created})`), 'Total'], ...body]}]), 'attendance_all.xlsx');
+});
+$('login').onsubmit = guard(async () => { password = $('pw').value; await home(); $('pw').value = ''; });
+$('create').onsubmit = guard(async () => {
+  $('startBtn').disabled = true;
+  try {
+    const data = Object.fromEntries(new FormData($('create')));
+    const {id} = await call({action: 'create', ...data});
+    const {meetings} = await call({action: 'meetings'});
+    $('create').reset();
+    await openMeeting(meetings.find(m => m.id === id));
+  } finally { $('startBtn').disabled = false; }
+});
+$('back').onclick = guard(home);
+$('toggle').onclick = guard(async () => { await call({action: isOpen ? 'close' : 'open', m: current.id}); await refresh(); draw(); });
+$('add').onsubmit = guard(async () => { await call({action: 'add', m: current.id, ...Object.fromEntries(new FormData($('add')))}); $('add').reset(); await refresh(); });
+$('spot').onclick = () => {
+  const p = rows.filter(x => x.status === 'present').sort(() => Math.random() - .5).slice(0, 5);
+  $('picked').textContent = p.length ? 'Please raise your hand: ' + p.map(x => x.name + ' ' + x.surname).join(', ') : 'Nobody checked in yet.';
+};
+$('qr').onclick = () => $('qr').requestFullscreen();
+$('loc').onclick = () => {
+  $('st').textContent = 'Locating…';
+  navigator.geolocation.getCurrentPosition(p => {
+    $('lat').value = p.coords.latitude.toFixed(6); $('lon').value = p.coords.longitude.toFixed(6);
+    $('st').textContent = 'Accuracy ±' + Math.round(p.coords.accuracy) + ' m';
+  }, () => $('st').textContent = 'Could not get location. Type it instead.', {enableHighAccuracy: true, timeout: 15000});
+};
+</script></body></html>

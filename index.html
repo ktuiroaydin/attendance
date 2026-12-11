@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Attendance check-in</title><link rel="stylesheet" href="style.css"></head>
+<body><main>
+<div class="card info" id="card"><h1 id="title">Attendance</h1><p id="text">Please wait…</p>
+<form id="f" hidden>
+  <label for="name">Name</label><input id="name" name="name" required maxlength="60" autocomplete="given-name">
+  <label for="surname">Surname</label><input id="surname" name="surname" required maxlength="60" autocomplete="family-name">
+  <label for="number">Student number (6 digits)</label><input id="number" name="number" required pattern="[0-9]{6}" maxlength="6" inputmode="numeric">
+  <button class="wide" id="go">Check in</button>
+  <p class="muted" id="privacy" hidden>Your location is checked once to confirm you are at the meeting. It is not saved.</p>
+</form></div>
+</main>
+<script src="config.js"></script><script src="api.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } }
+};
+function show(kind, title, text, form) {
+  $('card').className = 'card ' + kind; $('title').textContent = title; $('text').textContent = text; $('f').hidden = !form;
+}
+function deviceId() {
+  let d = store.get('device');
+  if (!d) {
+    d = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+    if (!store.set('device', d)) throw new Error('Allow site data (turn off private browsing), then scan again.');
+  }
+  return d;
+}
+function locate() {
+  return new Promise(done => {
+    if (!navigator.geolocation) return done({});
+    navigator.geolocation.getCurrentPosition(
+      p => done({lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy}),
+      () => done({}), {enableHighAccuracy: true, timeout: 12000, maximumAge: 0});
+  });
+}
+async function start() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, '', location.pathname);
+  if (!p.get('sig')) return show('info', 'Attendance', 'To check in, scan the QR code shown at your meeting.');
+  let info;
+  try {
+    // The code is checked the moment it is scanned; the form can then take longer.
+    info = await api({action: 'scan', m: p.get('m'), slot: p.get('slot'), sig: p.get('sig')},
+      () => show('info', 'Attendance', 'Many students are checking in. Keep this page open…'));
+  } catch (e) { return show('bad', 'Not checked in', e.message); }
+  const saved = JSON.parse(store.get('profile') || '{}');
+  for (const k of ['name', 'surname', 'number']) $(k).value = saved[k] || '';
+  $('privacy').hidden = !info.location;
+  show('info', info.title, 'Enter your details and press Check in.', true);
+  $('f').onsubmit = async e => {
+    e.preventDefault();
+    const profile = {name: $('name').value, surname: $('surname').value, number: $('number').value};
+    $('go').disabled = true; $('go').textContent = 'Checking in…';
+    try {
+      const device = deviceId();
+      const where = info.location ? await locate() : {};
+      const r = await api({action: 'checkin', ticket: info.ticket, device, ...profile, ...where},
+        () => show('info', info.title, 'In the queue. Keep this page open…'));
+      if (r.status === 'present') { store.set('profile', JSON.stringify(profile)); show('good', 'Checked in ✓', r.who + ' · ' + info.title); }
+      else if (r.status === 'review') show('warn', 'Waiting for approval', 'Your check-in was recorded but needs approval. Please see the organizer.');
+      else show('bad', 'Not accepted', 'Please speak to the organizer.');
+    } catch (err) {
+      show('info', info.title, '', true); $('text').textContent = err.message;
+      $('go').disabled = false; $('go').textContent = 'Check in';
+    }
+  };
+}
+start();
+</script></body></html>
